@@ -8,6 +8,7 @@ const net = require('net');
 
 let window;
 let shuttingDown = false;
+let declinedReleaseId = null;
 const children = new Set();
 let logPath;
 
@@ -200,50 +201,100 @@ function prepareLiveBackend() {
   return { runtimeConfig, backendDir: liveBackendDir, getState: () => state, saveState };
 }
 
-async function checkAndApplyGitHubUpdates({ python, backendDir, getState, saveState, isBackground = false }) {
+function compareSemver(a, b) {
+  const parse = value => {
+    const match = String(value || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/i);
+    return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+  };
+  const va = parse(a);
+  const vb = parse(b);
+  if (!va || !vb) return null;
+  for (let i = 0; i < 3; i++) {
+    if (va[i] !== vb[i]) return va[i] > vb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+async function checkAndApplyGitHubUpdates({ python, backendDir, runtimeConfig, getState, saveState, isBackground = false }) {
   if (smokeTest) return { updated: false, restarting: false };
   const state = getState();
   const repo = state.repo || 'khusan-1-lox/pdf-toolkit';
   const branch = state.branch || 'main';
+  const currentVersion = runtimeConfig?.version || (app.isPackaged ? app.getVersion() : null);
 
   // 1. Check GitHub Releases for a newer .exe installer
   try {
-    const releases = await fetchJson(`https://api.github.com/repos/${repo}/releases?per_page=5`);
+    const releases = await fetchJson(`https://api.github.com/repos/${repo}/releases?per_page=10`);
     if (Array.isArray(releases) && releases.length > 0) {
-      const latest = releases[0];
-      const publishedAt = Date.parse(latest.published_at || 0);
-      const baseline = Date.parse(state.lastReleasePublishedAt || state.builtAt || 0);
-      const exeAsset = (latest.assets || []).find(a => /setup.*\.exe$/i.test(a.name)) || (latest.assets || []).find(a => /\.exe$/i.test(a.name));
-      if (exeAsset && publishedAt > baseline && latest.id !== state.installedReleaseId) {
-        log(`Found new GitHub Release ${latest.tag_name} (${exeAsset.name})`);
-        if (!isBackground) {
-          startupScreen(`Найдена новая версия ${latest.tag_name} на GitHub! Скачиваем обновление…`);
-        }
-        const installerPath = path.join(app.getPath('temp'), `PDF-Toolkit-Update-${latest.id}.exe`);
-        await downloadFile(exeAsset.browser_download_url, installerPath);
-        saveState({
-          installedReleaseId: latest.id,
-          lastReleasePublishedAt: latest.published_at
-        });
+      const latest = releases.find(r => r && !r.draft && !r.prerelease);
+      if (latest && latest.id !== declinedReleaseId) {
+        const cmp = currentVersion ? compareSemver(latest.tag_name, currentVersion) : null;
+        const publishedAt = Date.parse(latest.published_at || 0);
+        const baseline = Date.parse(state.builtAt || state.lastReleasePublishedAt || 0);
+        const isNewer = cmp !== null ? cmp > 0 : publishedAt > baseline;
+        const portableExe = process.env.PORTABLE_EXECUTABLE_FILE || '';
+        const assets = latest.assets || [];
+        const exeAsset = portableExe
+          ? assets.find(a => /portable.*\.exe$/i.test(a.name)) || assets.find(a => /\.exe$/i.test(a.name))
+          : assets.find(a => /setup.*\.exe$/i.test(a.name)) || assets.find(a => /\.exe$/i.test(a.name));
 
-        let shouldInstall = true;
-        if (isBackground && window) {
-          const choice = await dialog.showMessageBox(window, {
-            type: 'info',
-            buttons: ['Обновить и перезапустить', 'Позже'],
-            defaultId: 0,
-            title: 'Обновление PDF Toolkit',
-            message: `Скачана новая версия PDF Toolkit (${latest.tag_name}) с GitHub.`,
-            detail: 'Установить обновление и перезапустить программу сейчас?'
-          });
-          shouldInstall = choice.response === 0;
-        }
+        if (isNewer && exeAsset) {
+          log(`Found new GitHub Release ${latest.tag_name} (current: ${currentVersion || 'unknown'}, asset: ${exeAsset.name})`);
+          if (!isBackground) {
+            startupScreen(`Найдена новая версия ${latest.tag_name} на GitHub! Скачиваем обновление…`);
+          }
+          const installerPath = path.join(app.getPath('temp'), `PDF-Toolkit-Update-${latest.id}.exe`);
+          await downloadFile(exeAsset.browser_download_url, installerPath);
 
-        if (shouldInstall) {
+          let shouldInstall = true;
+          if (isBackground && window && !window.isDestroyed()) {
+            const choice = await dialog.showMessageBox(window, {
+              type: 'info',
+              buttons: ['Обновить и перезапустить', 'Позже'],
+              defaultId: 0,
+              cancelId: 1,
+              title: 'Обновление PDF Toolkit',
+              message: `Скачана новая версия PDF Toolkit (${latest.tag_name}) с GitHub.`,
+              detail: 'Установить обновление и перезапустить программу сейчас?'
+            });
+            shouldInstall = choice.response === 0;
+          }
+
+          if (!shouldInstall) {
+            declinedReleaseId = latest.id;
+            log(`User postponed update ${latest.tag_name}`);
+            return { updated: false, restarting: false };
+          }
+
+          const exeToRelaunch = portableExe || process.execPath;
+          const installDir = path.dirname(exeToRelaunch);
+          const q = value => String(value).replace(/'/g, "''");
+          const psLines = [
+            `$installer = '${q(installerPath)}'`,
+            `$targetExe = '${q(exeToRelaunch)}'`,
+            `$installDir = '${q(installDir)}'`,
+            `Wait-Process -Id ${process.pid} -Timeout 20 -ErrorAction SilentlyContinue`,
+            `Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($installDir, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+            `Start-Sleep -Milliseconds 600`,
+          ];
+          if (portableExe) {
+            psLines.push(
+              `Copy-Item -Path $installer -Destination $targetExe -Force`,
+              `Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue`,
+              `Start-Process -FilePath $targetExe`
+            );
+          } else {
+            // NSIS requires /D=<dir> unquoted as the final argument, even when path has spaces.
+            psLines.push(
+              `$proc = Start-Process -FilePath $installer -ArgumentList "/S /D=$installDir" -Wait -PassThru`,
+              `if ($proc.ExitCode -eq 0) { Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue }`,
+              `Start-Process -FilePath $targetExe`
+            );
+          }
+
+          log(`Launching updater script for ${latest.tag_name} -> ${installDir}`);
           stopChildren();
-          const exeToRelaunch = process.execPath;
-          const psCmd = `Start-Sleep -Seconds 2; Start-Process -FilePath '${installerPath.replace(/'/g, "''")}' -ArgumentList '/S' -Wait; Start-Process -FilePath '${exeToRelaunch.replace(/'/g, "''")}'`;
-          spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], {
+          spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psLines.join('; ')], {
             detached: true,
             windowsHide: true,
             stdio: 'ignore'
@@ -497,7 +548,7 @@ else {
         if (shuttingDown || updating) return;
         updating = true;
         try {
-          const bgUpdate = await checkAndApplyGitHubUpdates({ python, backendDir, getState, saveState, isBackground: true });
+          const bgUpdate = await checkAndApplyGitHubUpdates({ python, backendDir, runtimeConfig, getState, saveState, isBackground: true });
           if (bgUpdate.updated && !bgUpdate.restarting && bgUpdate.newSha) {
             log('Restarting local backend after background hot-update from GitHub...');
             await killAndWait(backend, 3000);
