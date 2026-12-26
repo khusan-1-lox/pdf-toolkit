@@ -98,9 +98,9 @@ async def page_numbers(
     if fmt not in ALLOWED_FORMATS:
         raise HTTPException(status_code=400, detail=f"Invalid format, must be one of {', '.join(sorted(ALLOWED_FORMATS))}")
 
-    # validate fontSize
+    # validate fontSize (tolerant to decimal strings)
     try:
-        fontsize_i = int(str(fontSize).strip())
+        fontsize_i = int(round(float(str(fontSize).strip().replace(",", "."))))
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid fontSize")
     if not (6 <= fontsize_i <= 72):
@@ -112,17 +112,17 @@ async def page_numbers(
         color_str = DEFAULT_COLOR
     color_rgb = parse_color(color_str)
 
-    # validate margin
+    # validate margin (tolerant to decimal strings)
     try:
-        margin_i = int(str(margin).strip())
+        margin_i = int(round(float(str(margin).strip().replace(",", "."))))
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid margin")
     if not (0 <= margin_i <= 100):
         raise HTTPException(status_code=400, detail="Invalid margin, must be 0-100")
 
-    # validate startNumber
+    # validate startNumber (tolerant to decimal strings)
     try:
-        start_i = int(str(startNumber).strip())
+        start_i = int(round(float(str(startNumber).strip().replace(",", "."))))
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid startNumber")
     if not (1 <= start_i <= 100000):
@@ -146,11 +146,15 @@ async def page_numbers(
             raise HTTPException(status_code=400, detail="Encrypted PDF not supported")
         raise HTTPException(status_code=400, detail="Invalid PDF")
 
+    if doc.needs_pass:
+        doc.close()
+        raise HTTPException(status_code=400, detail="Encrypted PDF not supported")
+
     if len(doc) == 0:
         doc.close()
         raise HTTPException(status_code=400, detail="PDF has no pages")
 
-    n = len(doc)
+    n = start_i + len(doc) - 1
 
     uid = str(uuid.uuid4())
     d = os.path.join(TMP_ROOT, uid)
@@ -210,33 +214,14 @@ async def page_numbers(
             if x + txt_len > w - margin_i:
                 x = max(margin_i, w - txt_len - margin_i)
 
-            shape = page.new_shape()
-            try:
-                shape.insert_text(
-                    fitz.Point(x, y),
-                    text,
-                    fontsize=fontsize_i,
-                    fontname="helv",
-                    color=color_rgb,
-                )
-                shape.finish(color=color_rgb, fill=color_rgb)
-                shape.commit(overlay=True)
-            except Exception:
-                # fallback direct insert
-                try:
-                    page.insert_text(
-                        fitz.Point(x, y),
-                        text,
-                        fontsize=fontsize_i,
-                        fontname="helv",
-                        color=color_rgb,
-                    )
-                except Exception:
-                    pass
-                try:
-                    shape.commit(overlay=True)
-                except Exception:
-                    pass
+            page.insert_text(
+                fitz.Point(x, y),
+                text,
+                fontsize=fontsize_i,
+                fontname="helv",
+                color=color_rgb,
+                overlay=True,
+            )
 
         doc.save(out_path, garbage=4, deflate=True, clean=True)
         doc.close()

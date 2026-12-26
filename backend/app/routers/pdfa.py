@@ -1,4 +1,5 @@
 import asyncio
+import glob
 import os
 import shutil
 import subprocess
@@ -26,12 +27,29 @@ def schedule_delete(path: str):
     threading.Thread(target=delete, daemon=True).start()
 
 
+def find_ghostscript() -> str | None:
+    gs = shutil.which("gs") or shutil.which("gswin64c") or shutil.which("gswin32c")
+    if gs:
+        return gs
+    for pattern in (
+        r"C:\Program Files\gs\gs*\bin\gswin64c.exe",
+        r"C:\Program Files (x86)\gs\gs*\bin\gswin32c.exe",
+    ):
+        matches = sorted(glob.glob(pattern), reverse=True)
+        if matches:
+            return matches[0]
+    return None
+
+
 def validate_pdfa_metadata(out_path):
     # A structural check, not a replacement for an ISO validator such as veraPDF.
     with fitz.open(out_path) as doc:
         if not len(doc) or doc.needs_pass:
             raise ValueError("PDF/A output is empty or encrypted")
-        root = ET.fromstring(doc.get_xml_metadata())
+        xml_meta = doc.get_xml_metadata()
+        if not xml_meta or not xml_meta.strip():
+            raise ValueError("Converter did not produce PDF/A-2b metadata")
+        root = ET.fromstring(xml_meta)
         namespace = "{http://www.aiim.org/pdfa/ns/id/}"
         values = {}
         for node in root.iter():
@@ -51,17 +69,17 @@ async def convert_to_pdfa(in_path, out_path):
                 raise HTTPException(400, "Encrypted PDF not supported")
             if not len(source):
                 raise HTTPException(400, "PDF has no pages")
-        gs = shutil.which("gs") or shutil.which("gswin64c") or shutil.which("gswin32c")
+        gs = find_ghostscript()
         if not gs:
             raise HTTPException(503, "PDF/A conversion requires Ghostscript on the server (gs or gswin64c in PATH)")
         directory = os.path.dirname(out_path)
         profile_path = os.path.abspath(os.path.join(directory, "srgb.icc"))
         with open(profile_path, "wb") as profile:
             profile.write(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
-        # PostScript strings must escape parentheses and backslashes in paths.
+        # PostScript strings must escape parentheses, backslashes, and non-ASCII bytes cleanly.
         escaped_profile = profile_path.replace("\\", "/").replace("(", "\\(").replace(")", "\\)")
         definition = os.path.join(directory, "pdfa.ps")
-        with open(definition, "w", encoding="ascii") as output:
+        with open(definition, "w", encoding="utf-8") as output:
             output.write(
                 "%!PS-Adobe-3.0\n"
                 "[/_objdef {icc_PDFA} /type /stream /OBJ pdfmark\n"
@@ -83,7 +101,8 @@ async def convert_to_pdfa(in_path, out_path):
             timeout=120, check=False, capture_output=True,
         )
         if completed.returncode:
-            raise ValueError("Ghostscript could not create compliant PDF/A-2b from this document")
+            stderr = (completed.stderr or b"").decode("utf-8", errors="replace").strip()[:300]
+            raise ValueError(f"Ghostscript could not create compliant PDF/A-2b from this document ({stderr})" if stderr else "Ghostscript could not create compliant PDF/A-2b from this document")
         validate_pdfa_metadata(out_path)
 
     await asyncio.to_thread(convert)

@@ -133,6 +133,9 @@ async def sign_pdf(
         if "password" in msg or "encrypt" in msg:
             raise HTTPException(status_code=400, detail="Encrypted PDF not supported")
         raise HTTPException(status_code=400, detail="Invalid PDF")
+    if doc.needs_pass:
+        doc.close()
+        raise HTTPException(status_code=400, detail="Encrypted PDF not supported")
     if len(doc) == 0:
         try:
             doc.close()
@@ -287,14 +290,6 @@ async def sign_pdf(
                     y0 = rect.y1 - nh - margin
                 rect_img = fitz.Rect(x0, y0, x0+nw, y0+nh)
 
-            # also use new_shape as per watermark spec
-            try:
-                _shape = page_obj.new_shape()
-                _shape.draw_rect(rect_img)
-                _shape.finish(fill_opacity=op_f, stroke_opacity=op_f)
-                _shape.commit(overlay=True)
-            except Exception:
-                pass
             try:
                 page_obj.insert_image(rect_img, stream=image_png_bytes, overlay=True, keep_proportion=True)
             except Exception as e:
@@ -311,12 +306,16 @@ async def sign_pdf(
         doc.save(out_path, garbage=4, deflate=True, clean=True)
         doc.close()
     except HTTPException:
+        if "d" in locals():
+            shutil.rmtree(d, ignore_errors=True)
         try:
             doc.close()
         except Exception:
             pass
         raise
     except Exception as e:
+        if "d" in locals():
+            shutil.rmtree(d, ignore_errors=True)
         try:
             doc.close()
         except Exception:

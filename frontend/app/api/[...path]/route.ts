@@ -13,8 +13,12 @@ async function proxy(request: NextRequest, {params}: {params: {path: string[]}})
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
+  let timedOut = false;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 180_000);
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 180_000);
   const abort = () => controller.abort();
   request.signal.addEventListener("abort", abort, {once: true});
   try {
@@ -27,6 +31,9 @@ async function proxy(request: NextRequest, {params}: {params: {path: string[]}})
     responseHeaders.set("cache-control", "no-store");
     return new Response(upstream.body, {status: upstream.status, headers: responseHeaders});
   } catch {
+    if (timedOut) {
+      return Response.json({detail: "The operation timed out after 3 minutes. Try a smaller file or fewer pages."}, {status: 504});
+    }
     return Response.json({detail: "PDF service is unavailable. Restart the app and try again."}, {status: 502});
   } finally {
     clearTimeout(timeout);

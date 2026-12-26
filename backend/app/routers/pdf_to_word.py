@@ -41,6 +41,12 @@ async def pdf_to_word(background_tasks: BackgroundTasks, file: UploadFile = File
     out_path = os.path.join(d, "converted.docx")
     try:
         await asyncio.to_thread(convert_pdf_to_docx, in_path, out_path)
+    except (FileNotFoundError, ImportError) as e:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(status_code=503, detail=f"PDF to Word requires python-docx/pdf2docx: {e}")
+    except ValueError as e:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         shutil.rmtree(d, ignore_errors=True)
         raise HTTPException(status_code=422, detail=f"Conversion failed: {e}")

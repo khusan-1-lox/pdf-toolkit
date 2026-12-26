@@ -1,8 +1,29 @@
-import fs from 'fs';
-const en = JSON.parse(fs.readFileSync('messages/en.json','utf8'));
-const ru = JSON.parse(fs.readFileSync('messages/ru.json','utf8'));
-function keys(o, p=''){ return Object.entries(o).flatMap(([k,v])=> v && typeof v==='object' && !Array.isArray(v) ? keys(v,p+k+'.') : [p+k]); }
-const ek = new Set(keys(en)), rk = new Set(keys(ru));
-const missingInRu = [...ek].filter(k=>!rk.has(k)), extraInRu = [...rk].filter(k=>!ek.has(k));
-if(missingInRu.length||extraInRu.length){ console.error({missingInRu, extraInRu}); process.exit(1); }
-console.log('i18n keys ok:', ek.size);
+import fs from "fs";
+
+const locales = ["en", "ru", "uz"];
+const keySets = {};
+
+function keys(obj, prefix = "") {
+  return Object.entries(obj).flatMap(([k, v]) =>
+    v && typeof v === "object" && !Array.isArray(v) ? keys(v, `${prefix}${k}.`) : [`${prefix}${k}`]
+  );
+}
+
+for (const loc of locales) {
+  const data = JSON.parse(fs.readFileSync(`messages/${loc}.json`, "utf8"));
+  keySets[loc] = new Set(keys(data));
+}
+
+const base = keySets.en;
+let ok = true;
+for (const loc of locales.slice(1)) {
+  const missing = [...base].filter((k) => !keySets[loc].has(k));
+  const extra = [...keySets[loc]].filter((k) => !base.has(k));
+  if (missing.length || extra.length) {
+    console.error({ locale: loc, missing, extra });
+    ok = false;
+  }
+}
+
+if (!ok) process.exit(1);
+console.log("i18n keys ok:", base.size, "across", locales.join(", "));

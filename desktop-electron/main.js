@@ -133,7 +133,7 @@ async function waitReady(url, child, timeout = 60000) {
     if (child.startError) throw child.startError;
     if (child.exitCode !== null || child.signalCode !== null) throw new Error('Локальный сервер остановился. Подробности сохранены в журнале.');
     try { if (await request(url) === 200) return; } catch {}
-    await new Promise(resolve => setTimeout(resolve, 400));
+    await new Promise(resolve => setTimeout(resolve, 80));
   }
   throw new Error('Сервер приложения не успел запуститься. Подробности сохранены в журнале.');
 }
@@ -307,9 +307,29 @@ async function checkAndApplyGitHubUpdates({ python, backendDir, getState, saveSt
   return { updated: false, restarting: false };
 }
 
-async function findPython(backendDir, runtimeConfig) {
+async function findPython(backendDir, runtimeConfig, getState, saveState) {
+  const state = getState ? getState() : {};
+  const bundledPython = path.join(resources(), 'python', 'python.exe');
+  if (
+    runtimeConfig?.builtAt &&
+    state?.pythonPath &&
+    state?.pythonVerifiedAt === runtimeConfig.builtAt &&
+    fs.existsSync(state.pythonPath)
+  ) {
+    log(`Using cached Python: ${state.pythonPath}`);
+    return state.pythonPath;
+  }
+  if (
+    runtimeConfig?.builtAt &&
+    fs.existsSync(bundledPython) &&
+    state?.pythonVerifiedAt === runtimeConfig.builtAt
+  ) {
+    log(`Using verified bundled Python: ${bundledPython}`);
+    return bundledPython;
+  }
+
   const localPaths = [
-    path.join(resources(), 'python', 'python.exe'),
+    bundledPython,
     process.env.PDF_TOOLKIT_PYTHON,
     path.join(__dirname, '..', '.venv-test', 'Scripts', 'python.exe'),
     path.join(__dirname, '..', '.venv', 'Scripts', 'python.exe'),
@@ -319,8 +339,16 @@ async function findPython(backendDir, runtimeConfig) {
   ].filter(Boolean);
   for (const python of new Set(localPaths)) {
     if (!fs.existsSync(python)) continue;
-    try { await run(python, ['-c', 'import app.main'], { cwd: backendDir }); log(`Using Python: ${python}`); return python; }
-    catch (error) { log(`Python candidate not ready: ${error.message}`); }
+    try {
+      await run(python, ['-c', 'import app.main'], { cwd: backendDir });
+      log(`Using Python: ${python}`);
+      if (saveState && runtimeConfig?.builtAt) {
+        saveState({ pythonPath: python, pythonVerifiedAt: runtimeConfig.builtAt });
+      }
+      return python;
+    } catch (error) {
+      log(`Python candidate not ready: ${error.message}`);
+    }
   }
   startupScreen('Подготавливаем Python для PDF-инструментов. При первом запуске требуется интернет; это может занять пару минут…');
   const candidates = [['py', ['-3.12']], ['py', ['-3.11']], ['py', ['-3.10']], ['python', []], ['py', ['-3']]];
@@ -356,7 +384,25 @@ async function findPython(backendDir, runtimeConfig) {
   startupScreen('Устанавливаем компоненты обработки PDF (только при первом запуске)…');
   await run(python, ['-m', 'pip', 'install', '-r', path.join(backendDir, 'requirements.txt'), '--disable-pip-version-check', '--no-warn-script-location']);
   await run(python, ['-c', 'import app.main'], { cwd: backendDir });
+  if (saveState && runtimeConfig?.builtAt) {
+    saveState({ pythonPath: python, pythonVerifiedAt: runtimeConfig.builtAt });
+  }
   return python;
+}
+
+function killAndWait(child, timeoutMs = 3000) {
+  return new Promise(resolve => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return resolve();
+    let settled = false;
+    const finish = () => { if (!settled) { settled = true; resolve(); } };
+    const timer = setTimeout(finish, timeoutMs);
+    child.once('exit', () => { clearTimeout(timer); finish(); });
+    if (process.platform === 'win32' && child.pid) {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } else {
+      try { child.kill(); } catch { finish(); }
+    }
+  });
 }
 
 function stopChildren() {
@@ -390,27 +436,27 @@ else {
           icon: path.join(__dirname, 'icon.ico'),
           webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true }
         });
-        startupScreen('Запускаем PDF-инструменты и проверяем обновления на GitHub…');
+        startupScreen('Запускаем PDF Toolkit…');
       }
       const { runtimeConfig, backendDir, getState, saveState } = prepareLiveBackend();
       const frontendDir = path.join(resources(), 'frontend');
       if (!fs.existsSync(path.join(frontendDir, 'server.js'))) throw new Error('Сборка интерфейса отсутствует. Выполните npm run build в папке desktop-electron.');
-      const python = await findPython(backendDir, runtimeConfig);
 
-      // Check GitHub for new Release .exe or new commit on main before starting backend
-      const updateResult = await checkAndApplyGitHubUpdates({ python, backendDir, getState, saveState, isBackground: false });
-      if (updateResult.restarting) return;
-
-      const backendPort = await freePort();
+      // Allocate both ports and resolve Python cleanly without blocking on GitHub updates.
+      const [[backendPort, frontendPort], python] = await Promise.all([
+        Promise.all([freePort(), freePort()]),
+        findPython(backendDir, runtimeConfig, getState, saveState)
+      ]);
       const backendUrl = `http://127.0.0.1:${backendPort}`;
-      let backend = launch(python, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(backendPort)], {
+      const frontendUrl = `http://localhost:${frontendPort}`;
+
+      const startBackend = () => launch(python, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(backendPort)], {
         cwd: backendDir,
         env: { ...process.env, PYTHONUNBUFFERED: '1', PDF_TOOLKIT_TMP_DIR: path.join(app.getPath('userData'), 'documents') }
       });
-      await waitReady(`${backendUrl}/health`, backend);
 
-      const frontendPort = await freePort();
-      const frontendUrl = `http://localhost:${frontendPort}`;
+      // Start backend and frontend IN PARALLEL for instant launch.
+      let backend = startBackend();
       const frontend = launch(process.execPath, [path.join(frontendDir, 'server.js')], {
         cwd: frontendDir,
         env: {
@@ -423,35 +469,49 @@ else {
           NEXT_TELEMETRY_DISABLED: '1'
         }
       });
-      await waitReady(`${frontendUrl}/ru`, frontend);
-      if (await request(`${frontendUrl}/api/health`) !== 200) throw new Error('Не удалось связать интерфейс и PDF-сервер.');
-      log(`READY frontend=${frontendUrl} backend=${backendUrl}`);
 
-      if (smokeResult) fs.writeFileSync(smokeResult, JSON.stringify({ ready: true, frontendUrl, backendUrl, python, logPath }, null, 2));
-      if (smokeTest) { app.quit(); return; }
+      const backendReadyPromise = waitReady(`${backendUrl}/health`, backend);
+      const frontendReadyPromise = waitReady(`${frontendUrl}/ru`, frontend);
 
+      if (smokeTest) {
+        await Promise.all([backendReadyPromise, frontendReadyPromise]);
+        if (await request(`${frontendUrl}/api/health`) !== 200) throw new Error('Не удалось связать интерфейс и PDF-сервер.');
+        log(`READY frontend=${frontendUrl} backend=${backendUrl}`);
+        if (smokeResult) fs.writeFileSync(smokeResult, JSON.stringify({ ready: true, frontendUrl, backendUrl, python, logPath }, null, 2));
+        app.quit();
+        return;
+      }
+
+      // Show UI immediately as soon as frontend responds — don't wait for backend or GitHub!
+      await frontendReadyPromise;
       window.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
       window.webContents.on('will-navigate', (event, url) => { if (!url.startsWith(`${frontendUrl}/`)) event.preventDefault(); });
       await window.loadURL(`${frontendUrl}/ru`);
+      backendReadyPromise.then(() => {
+        log(`READY frontend=${frontendUrl} backend=${backendUrl}`);
+      }).catch(err => log(`Backend startup warning: ${err.message}`));
 
-      // Background check every 10 minutes while the app is open
-      setInterval(async () => {
-        if (shuttingDown) return;
-        const bgUpdate = await checkAndApplyGitHubUpdates({ python, backendDir, getState, saveState, isBackground: true });
-        if (bgUpdate.updated && !bgUpdate.restarting && bgUpdate.newSha) {
-          log('Restarting local backend after hot-update from GitHub...');
-          if (backend.pid) {
-            spawn('taskkill', ['/pid', String(backend.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      // Non-blocking background update check (8s after launch + every 15 minutes).
+      let updating = false;
+      const runBackgroundUpdateCheck = async () => {
+        if (shuttingDown || updating) return;
+        updating = true;
+        try {
+          const bgUpdate = await checkAndApplyGitHubUpdates({ python, backendDir, getState, saveState, isBackground: true });
+          if (bgUpdate.updated && !bgUpdate.restarting && bgUpdate.newSha) {
+            log('Restarting local backend after background hot-update from GitHub...');
+            await killAndWait(backend, 3000);
+            backend = startBackend();
+            await waitReady(`${backendUrl}/health`, backend).catch(err => log(`Backend restart warning: ${err.message}`));
           }
-          await new Promise(r => setTimeout(r, 800));
-          backend = launch(python, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(backendPort)], {
-            cwd: backendDir,
-            env: { ...process.env, PYTHONUNBUFFERED: '1', PDF_TOOLKIT_TMP_DIR: path.join(app.getPath('userData'), 'documents') }
-          });
-          await waitReady(`${backendUrl}/health`, backend).catch(() => {});
-          if (window && !window.isDestroyed()) window.webContents.reload();
+        } catch (err) {
+          log(`Background update error: ${err.message}`);
+        } finally {
+          updating = false;
         }
-      }, 10 * 60 * 1000).unref();
+      };
+      setTimeout(runBackgroundUpdateCheck, 8000).unref();
+      setInterval(runBackgroundUpdateCheck, 15 * 60 * 1000).unref();
     } catch (error) {
       log(error.stack || error.message);
       if (smokeResult) fs.writeFileSync(smokeResult, JSON.stringify({ ready: false, error: error.message, logPath }, null, 2));

@@ -44,7 +44,7 @@ from .routers.advanced import router as advanced_router
 class PasswordMaskingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
-            record.msg = record.msg.replace(record.msg, self._mask_passwords(record.msg))
+            record.msg = self._mask_passwords(record.msg)
         if hasattr(record, 'args') and record.args:
             record.args = tuple(
                 self._mask_passwords(str(arg)) if isinstance(arg, str) else arg
@@ -65,18 +65,26 @@ logging.getLogger("uvicorn.access").addFilter(PasswordMaskingFilter())
 app = FastAPI(title="PDF Toolkit API")
 
 # Security middleware
-allowed_hosts = ["your-domain.com", "*.your-domain.com", "localhost", "127.0.0.1", "testserver"]
-if os.getenv("PYTEST_CURRENT_TEST") and "testserver" not in allowed_hosts:
-    allowed_hosts.append("testserver")
+allowed_hosts = ["your-domain.com", "*.your-domain.com", "localhost", "127.0.0.1", "api", "testserver"]
+extra_hosts = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "").split(",") if h.strip()]
+for h in extra_hosts:
+    if h not in allowed_hosts:
+        allowed_hosts.append(h)
 
 app.add_middleware(
     TrustedHostMiddleware,
     allowed_hosts=allowed_hosts
 )
 
+cors_origins = ["https://your-domain.com", "http://localhost:3000"]
+extra_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+for o in extra_origins:
+    if o not in cors_origins:
+        cors_origins.append(o)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://your-domain.com", "http://localhost:3000"],
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
@@ -116,6 +124,32 @@ app.include_router(advanced_router)
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
+
+
+def _has_module(name: str) -> bool:
+    import importlib.util
+    return importlib.util.find_spec(name) is not None
+
+
+@app.get("/api/capabilities")
+def capabilities():
+    from .services.office_convert import find_libreoffice
+    from .routers.ocr import find_tesseract, HAS_TESS
+    from .routers.pdfa import find_ghostscript
+    from .routers.html_to_pdf import HAS_WP
+
+    return {
+        "libreoffice": find_libreoffice() is not None,
+        "tesseract": bool(HAS_TESS and find_tesseract() is not None),
+        "ghostscript": find_ghostscript() is not None,
+        "weasyprint": bool(HAS_WP),
+        "pikepdf": _has_module("pikepdf"),
+        "python_docx": _has_module("docx"),
+        "openpyxl": _has_module("openpyxl"),
+        "python_pptx": _has_module("pptx"),
+        "pdf2docx": _has_module("pdf2docx"),
+        "pdfplumber": _has_module("pdfplumber"),
+    }
 
 
 # --- Fallback cleaner: every 600s delete folders older than 300s ---

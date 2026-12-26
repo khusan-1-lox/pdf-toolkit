@@ -133,13 +133,21 @@ async def protect_pdf(
             # e.g. permissions_print
             continue
 
-    # build permissions_flag
+    # build permissions_flag safely across pypdf 4/5/6
+    from pypdf.constants import UserAccessPermissions
     try:
-        from pypdf.constants import UserAccessPermissions
         from pypdf._writer import ALL_DOCUMENT_PERMISSIONS
     except ImportError:
-        from pypdf.generic import UserAccessPermissions  # type: ignore
-        ALL_DOCUMENT_PERMISSIONS = UserAccessPermissions.PRINT | UserAccessPermissions.MODIFY | UserAccessPermissions.EXTRACT | UserAccessPermissions.ADD_OR_MODIFY | UserAccessPermissions.FILL_FORM_FIELDS | UserAccessPermissions.EXTRACT_TEXT_AND_GRAPHICS | UserAccessPermissions.ASSEMBLE_DOC | UserAccessPermissions.PRINT_TO_REPRESENTATION  # fallback
+        ALL_DOCUMENT_PERMISSIONS = (
+            UserAccessPermissions.PRINT
+            | UserAccessPermissions.MODIFY
+            | UserAccessPermissions.EXTRACT
+            | UserAccessPermissions.ADD_OR_MODIFY
+            | UserAccessPermissions.FILL_FORM_FIELDS
+            | UserAccessPermissions.EXTRACT_TEXT_AND_GRAPHICS
+            | UserAccessPermissions.ASSEMBLE_DOC
+            | UserAccessPermissions.PRINT_TO_REPRESENTATION
+        )
 
     # start with ALL, then clear bits if false
     permissions_flag = ALL_DOCUMENT_PERMISSIONS
@@ -202,11 +210,22 @@ async def protect_pdf(
                 writer.add_metadata({k: v for k, v in reader.metadata.items() if v is not None})
             except Exception:
                 pass
-        # encrypt signature: encrypt(user_pwd, owner_pwd, use_128bit=True, permissions_flag=...)
-        if owner_pwd is not None:
-            writer.encrypt(user_pwd, owner_pwd, use_128bit=True, permissions_flag=permissions_flag)
+        # encrypt signature compatible with pypdf 4/5/6
+        import inspect
+        import secrets
+        effective_owner = owner_pwd if owner_pwd is not None else (
+            secrets.token_urlsafe(24) if not all(perms.values()) else None
+        )
+        sig_params = inspect.signature(writer.encrypt).parameters
+        encrypt_kwargs = {"permissions_flag": permissions_flag}
+        if "algorithm" in sig_params:
+            encrypt_kwargs["algorithm"] = "AES-128"
+        elif "use_128bit" in sig_params:
+            encrypt_kwargs["use_128bit"] = True
+        if effective_owner is not None:
+            writer.encrypt(user_pwd, effective_owner, **encrypt_kwargs)
         else:
-            writer.encrypt(user_pwd, use_128bit=True, permissions_flag=permissions_flag)
+            writer.encrypt(user_pwd, **encrypt_kwargs)
     except HTTPException:
         raise
     except Exception as e:

@@ -84,15 +84,26 @@ def fetch_public_resource(url: str):
         return {"string": raw, "mime_type": mime, "encoding": None, "redirected_url": url}
     for _ in range(6):
         parsed, host, port, ips = validate_public_url(url)
-        connection = http.client.HTTPConnection(host, port, timeout=10)
+        last_err = None
+        connection = None
+        for ip in ips:
+            conn = http.client.HTTPConnection(host, port, timeout=10)
+            try:
+                # HTTPConnection accepts an already connected socket. TLS retains
+                # hostname verification and SNI even though the connection is IP-pinned.
+                conn.sock = socket.create_connection((ip, port), timeout=10)
+                if parsed.scheme == "https":
+                    conn.sock = ssl.create_default_context().wrap_socket(
+                        conn.sock, server_hostname=host,
+                    )
+                connection = conn
+                break
+            except OSError as exc:
+                last_err = exc
+                conn.close()
+        if connection is None:
+            raise HTTPException(422, f"Could not connect to the website: {last_err}")
         try:
-            # HTTPConnection accepts an already connected socket. TLS retains
-            # hostname verification and SNI even though the connection is IP-pinned.
-            connection.sock = socket.create_connection((ips[0], port), timeout=10)
-            if parsed.scheme == "https":
-                connection.sock = ssl.create_default_context().wrap_socket(
-                    connection.sock, server_hostname=host,
-                )
             request_target = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
             connection.request("GET", request_target, headers={
                 "User-Agent": "PDFToolkit/1.0", "Accept-Encoding": "identity",
@@ -144,8 +155,10 @@ async def convert_html(html_str: str, out_path: str, base_url: Optional[str] = N
                     raise HTTPException(413, "HTML external resources exceed the size limit")
                 return result
             except HTTPException as exc:
-                # WeasyPrint normally swallows fetch errors and keeps rendering.
-                # A blocked local resource must be reported, not quietly omitted.
+                # Ignore benign unsupported data: URIs (e.g. inline favicons / blank data:,).
+                # Still report blocked network/SSRF URLs and oversized resources.
+                if exc.status_code == 400 and str(url).startswith("data:"):
+                    return {"string": b"", "mime_type": "application/octet-stream", "encoding": None, "redirected_url": url}
                 if exc.status_code in {400, 413}:
                     blocked.append(exc)
                 raise

@@ -27,11 +27,15 @@ async def ppt_to_pdf(background_tasks: BackgroundTasks, file: UploadFile = File(
     uid = str(uuid.uuid4())
     d = os.path.join(TMP_ROOT, uid)
     os.makedirs(d, exist_ok=True)
-    in_path = os.path.join(d, os.path.basename(file.filename))
+    ext = os.path.splitext(file.filename)[1].lower()
+    in_path = os.path.join(d, f"input{ext}")
     with open(in_path, "wb") as out:
         out.write(data)
     try:
         out_pdf = await convert_office_to_pdf(in_path, d)
+    except (FileNotFoundError, ImportError) as e:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
         shutil.rmtree(d, ignore_errors=True)
         raise HTTPException(status_code=422, detail=f"Conversion failed: {e}")

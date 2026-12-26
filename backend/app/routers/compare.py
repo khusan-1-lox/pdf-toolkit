@@ -11,7 +11,8 @@ MAX_COMPARE_PAGES = 100
 
 
 def render_page(page):
-    scale = min(1.0, 1600 / max(page.rect.width, page.rect.height))
+    longest = max(1.0, page.rect.width, page.rect.height)
+    scale = min(1.0, 1600 / longest)
     pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False, colorspace=fitz.csRGB)
     thumb = "data:image/jpeg;base64," + base64.b64encode(
         pix.tobytes("jpg", jpg_quality=60)

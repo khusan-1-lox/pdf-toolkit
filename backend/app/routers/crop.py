@@ -4,6 +4,7 @@ import uuid
 import os
 import shutil
 import time
+import math
 import re
 
 from ..config import TMP_ROOT, MAX_FILE_SIZE, RETENTION_SECONDS
@@ -95,6 +96,8 @@ def parse_float_field(raw: str | None, name: str, allow_zero=True, min_val=None,
         v = float(s)
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid {name}: must be a number")
+    if not math.isfinite(v):
+        raise HTTPException(status_code=400, detail=f"Invalid {name}: must be a finite number")
     if not allow_zero and v == 0:
         raise HTTPException(status_code=400, detail=f"Invalid {name}: must be > 0")
     if min_val is not None and v < min_val:
@@ -148,6 +151,10 @@ async def crop_pdf(
         if "password" in msg or "encrypt" in msg:
             raise HTTPException(status_code=400, detail="Encrypted PDF not supported")
         raise HTTPException(status_code=400, detail="Invalid PDF")
+
+    if doc.needs_pass:
+        doc.close()
+        raise HTTPException(status_code=400, detail="Encrypted PDF not supported")
 
     if len(doc) == 0:
         try:
@@ -213,7 +220,8 @@ async def crop_pdf(
                 # ensure non-empty
                 if new_rect.width <= 1 or new_rect.height <= 1 or new_rect.x0 >= new_rect.x1 or new_rect.y0 >= new_rect.y1:
                     raise HTTPException(status_code=400, detail="Crop margins too large for page size")
-                page.set_cropbox(new_rect)
+                unrotated = (new_rect * page.derotation_matrix).normalize() & page.mediabox
+                page.set_cropbox(unrotated)
         except HTTPException:
             try:
                 doc.close()
@@ -233,8 +241,12 @@ async def crop_pdf(
         w_v = parse_float_field(w, "w", min_val=0.1, max_val=10000)
         h_v = parse_float_field(h, "h", min_val=0.1, max_val=10000)
 
-        # w/h must be >0 already validated; also check x,y+w/h within page
-        # rect unit is always points per spec, ignore mm for rect
+        if is_mm:
+            x_v *= MM_TO_PT
+            y_v *= MM_TO_PT
+            w_v *= MM_TO_PT
+            h_v *= MM_TO_PT
+
         # validate before apply
         for pg_num in target_pages:
             page = doc.load_page(pg_num - 1)
@@ -265,7 +277,8 @@ async def crop_pdf(
                 page = doc.load_page(pg_num - 1)
                 rect = page.rect
                 new_rect = fitz.Rect(rect.x0 + x_v, rect.y0 + y_v, rect.x0 + x_v + w_v, rect.y0 + y_v + h_v)
-                page.set_cropbox(new_rect)
+                unrotated = (new_rect * page.derotation_matrix).normalize() & page.mediabox
+                page.set_cropbox(unrotated)
         except HTTPException:
             try:
                 doc.close()

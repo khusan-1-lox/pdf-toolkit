@@ -8,6 +8,7 @@ baseline; rectangle/image x/y is its top-left. Colors are #RRGGBB.
 
 import json
 import io
+import logging
 import math
 import re
 from contextlib import ExitStack, contextmanager
@@ -32,9 +33,18 @@ def _bad(message):
 
 
 async def _read(upload, limit=MAX_FILE_SIZE):
-    data = await upload.read(limit + 1)
-    if len(data) > limit:
-        raise HTTPException(413, "File too large")
+    chunks = []
+    total = 0
+    chunk_size = 4 * 1024 * 1024
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(413, "File too large")
+        chunks.append(chunk)
+    data = b"".join(chunks)
     if not data:
         _bad("Empty file")
     return data
@@ -59,6 +69,7 @@ def _guard():
     except HTTPException:
         raise
     except Exception as exc:
+        logging.getLogger(__name__).exception("PDF operation failed: %s", exc)
         raise HTTPException(400, "Cannot process these PDF operations") from exc
 
 
@@ -104,28 +115,49 @@ def _page(doc, op):
     return doc[_integer(op.get("page"), "page", 1, len(doc)) - 1]
 
 
-def _dimensions(page):
-    # Page.rect includes /Rotate; insertion APIs expect the unrotated page.
+def _dimensions(page, unit="pt"):
+    # Normalized coordinates from preview use rotated visual page.rect;
+    # explicit pt coordinates remain unrotated cropbox coordinates.
+    if unit == "normalized":
+        return page.rect.width, page.rect.height
     return page.cropbox.width, page.cropbox.height
 
 
 def _point(page, op, x, y):
-    width, height = _dimensions(page)
     unit = op.get("unit", "pt")
     if unit not in ("pt", "normalized"):
         _bad("unit must be pt or normalized")
+    width, height = _dimensions(page, unit)
     px = _number(x, "x", 0, 1 if unit == "normalized" else width)
     py = _number(y, "y", 0, 1 if unit == "normalized" else height)
-    return fitz.Point(px * width, py * height) if unit == "normalized" else fitz.Point(px, py)
+    if unit == "normalized":
+        visual = fitz.Point(px * width, py * height)
+        if page.rotation % 360:
+            return visual * page.derotation_matrix
+        return visual
+    return fitz.Point(px, py)
 
 
 def _rect(page, op):
-    point = _point(page, op, op.get("x"), op.get("y"))
-    size = _point(page, op, op.get("width"), op.get("height"))
-    width, height = _dimensions(page)
-    if size.x <= 0 or size.y <= 0 or point.x + size.x > width + .01 or point.y + size.y > height + .01:
+    unit = op.get("unit", "pt")
+    if unit not in ("pt", "normalized"):
+        _bad("unit must be pt or normalized")
+    width, height = _dimensions(page, unit)
+    px = _number(op.get("x"), "x", 0, 1 if unit == "normalized" else width)
+    py = _number(op.get("y"), "y", 0, 1 if unit == "normalized" else height)
+    pw = _number(op.get("width"), "width", 0, 1 if unit == "normalized" else width)
+    ph = _number(op.get("height"), "height", 0, 1 if unit == "normalized" else height)
+    if unit == "normalized":
+        px *= width
+        py *= height
+        pw *= width
+        ph *= height
+    if pw <= 0 or ph <= 0 or px + pw > width + .01 or py + ph > height + .01:
         _bad("Rectangle must have positive size and fit inside the page")
-    return fitz.Rect(point.x, point.y, point.x + size.x, point.y + size.y)
+    visual = fitz.Rect(px, py, px + pw, py + ph)
+    if unit == "normalized" and page.rotation % 360:
+        return (visual * page.derotation_matrix).normalize()
+    return visual
 
 
 def _download(doc, name):
@@ -188,6 +220,8 @@ async def edit_pdf(file: UploadFile = File(...), operations: str = Form(...), im
         except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
             _bad("Invalid or oversized image")
     with _guard(), await _open(file) as doc:
+        used_unicode = False
+        cjk_font = None
         for value in ops:
             op = _item(value)
             page = _page(doc, op)
@@ -197,24 +231,51 @@ async def edit_pdf(file: UploadFile = File(...), operations: str = Form(...), im
                 text = op.get("text")
                 if not isinstance(text, str) or not text.strip() or len(text) > 10000:
                     _bad("Text must contain 1–10000 characters")
+                unit = op.get("unit", "pt")
                 point = _point(page, op, op.get("x"), op.get("y"))
                 font_size = _number(op.get("fontSize", 18), "fontSize", 4, 200)
                 font_name = "helv"
                 font = fitz.Font("helv")
                 if any(ord(c) > 255 for c in text):
-                    font = fitz.Font("cjk")
+                    if cjk_font is None:
+                        cjk_font = fitz.Font("cjk")
+                    font = cjk_font
                     page.insert_font(fontname="unicode", fontbuffer=font.buffer)
                     font_name = "unicode"
-                width, height = _dimensions(page)
+                    used_unicode = True
+                width, height = _dimensions(page, "pt")
                 lines = text.splitlines()
-                if (point.y - font.ascender * font_size < 0
+                max_line_w = max((font.text_length(line, fontsize=font_size) for line in lines), default=0)
+                min_y = max(0, font.ascender * font_size)
+                max_y = max(min_y, height - (len(lines) - 1) * font_size * 1.2 + font.descender * font_size)
+                if unit == "normalized":
+                    point = fitz.Point(
+                        max(0, min(point.x, max(0, width - max_line_w))),
+                        max(min_y, min(point.y, max_y)),
+                    )
+                elif (point.y - font.ascender * font_size < 0
                         or point.y + (len(lines) - 1) * font_size * 1.2 - font.descender * font_size > height
                         or any(point.x + font.text_length(line, fontsize=font_size) > width for line in lines)):
                     _bad("Text does not fit inside the page; move it or reduce its font size")
                 page.insert_text(point, text, fontsize=font_size, fontname=font_name, color=color)
             elif kind == "rectangle":
                 fill = _color(op["fill"]) if op.get("fill") is not None else None
-                page.draw_rect(_rect(page, op), color=color, fill=fill, width=_number(op.get("lineWidth", 2), "lineWidth", .1, 50))
+                opacity = _number(op.get("opacity", 1.0), "opacity", 0.05, 1.0)
+                page.draw_rect(
+                    _rect(page, op),
+                    color=color,
+                    fill=fill,
+                    width=_number(op.get("lineWidth", 2), "lineWidth", .1, 50),
+                    stroke_opacity=opacity,
+                    fill_opacity=opacity,
+                )
+            elif kind == "highlight":
+                opacity = _number(op.get("opacity", 0.35), "opacity", 0.05, 1.0)
+                page.draw_rect(_rect(page, op), color=None, fill=color, fill_opacity=opacity, width=0)
+            elif kind == "line":
+                p1 = _point(page, op, op.get("x"), op.get("y"))
+                p2 = _point(page, op, op.get("x2"), op.get("y2"))
+                page.draw_line(p1, p2, color=color, width=_number(op.get("lineWidth", 2), "lineWidth", .1, 50))
             elif kind == "freehand":
                 points = op.get("points")
                 if not isinstance(points, list) or not 2 <= len(points) <= 10000:
@@ -231,6 +292,11 @@ async def edit_pdf(file: UploadFile = File(...), operations: str = Form(...), im
                 page.insert_image(_rect(page, op), stream=image_data, keep_proportion=True)
             else:
                 _bad("Unknown edit type; use text, rectangle, freehand or image")
+        if used_unicode:
+            try:
+                doc.subset_fonts()
+            except Exception:
+                pass
         return _download(doc, "edited")
 
 
@@ -240,7 +306,12 @@ def _field_info(page_number, widget):
     if widget.field_type == fitz.PDF_WIDGET_TYPE_CHECKBOX:
         info["checked"] = widget.field_value not in (None, "", "Off", False)
     if widget.choice_values:
-        info["choices"] = widget.choice_values
+        info["choices"] = [
+            {"value": str(c[0]), "label": str(c[1])} if isinstance(c, (tuple, list)) and len(c) >= 2
+            else str(c[0]) if isinstance(c, (tuple, list)) and len(c) == 1
+            else str(c)
+            for c in widget.choice_values
+        ]
     return info
 
 

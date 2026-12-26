@@ -34,16 +34,19 @@ def build_image_pdf(images, out_path, orientation, page_size, margin):
             with Image.open(io.BytesIO(data)) as source:
                 if source.format not in {"JPEG", "PNG", "WEBP", "BMP", "TIFF", "GIF", "PPM"}:
                     raise ValueError("Unsupported image format")
+                src_format = source.format
                 source.load()
-                image = ImageOps.exif_transpose(source).convert("RGBA")
+                image = ImageOps.exif_transpose(source)
+                has_alpha = image.mode in ("RGBA", "LA", "PA") or (
+                    image.mode == "P" and "transparency" in image.info
+                )
+                image = image.convert("RGBA")
                 # Composite alpha over white, including palette PNG and LA images.
                 background = Image.new("RGBA", image.size, "white")
                 background.alpha_composite(image)
                 rgb = background.convert("RGB")
                 width, height = rgb.size
                 if page_size == "fit":
-                    # Preserve the image aspect ratio; orientation is not meaningful
-                    # when the user explicitly chooses an image-sized page.
                     page_width, page_height = width * 0.72 + 2 * padding, height * 0.72 + 2 * padding
                 else:
                     page_width, page_height = PAGE_SIZES[page_size]
@@ -52,7 +55,10 @@ def build_image_pdf(images, out_path, orientation, page_size, margin):
                 page = doc.new_page(width=page_width, height=page_height)
                 content = fitz.Rect(padding, padding, page_width - padding, page_height - padding)
                 image_bytes = io.BytesIO()
-                rgb.save(image_bytes, "PNG")
+                if src_format == "JPEG" and not has_alpha:
+                    rgb.save(image_bytes, "JPEG", quality=92, optimize=True)
+                else:
+                    rgb.save(image_bytes, "PNG")
                 page.insert_image(content, stream=image_bytes.getvalue(), keep_proportion=True)
                 rgb.close()
                 background.close()

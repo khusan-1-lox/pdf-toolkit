@@ -116,9 +116,9 @@ async def watermark(
     if not (0.1 <= opacity_f <= 1.0):
         raise HTTPException(status_code=400, detail="Invalid opacity, must be 0.1-1.0")
 
-    # validate fontSize
+    # validate fontSize (tolerant to decimal strings like "36.0")
     try:
-        fontsize_i = int(str(fontSize).strip())
+        fontsize_i = int(round(float(str(fontSize).strip().replace(",", "."))))
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid fontSize")
     if not (8 <= fontsize_i <= 200):
@@ -130,12 +130,11 @@ async def watermark(
         color_str = DEFAULT_COLOR
     color_rgb = parse_color(color_str)
 
-    # validate rotation
+    # validate rotation (tolerant to decimal strings like "45.0")
     try:
-        rotation_i = int(str(rotation).strip())
+        rotation_i = int(round(float(str(rotation).strip().replace(",", "."))))
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid rotation")
-    # allow 0-360 or -360..360
     if not (-360 <= rotation_i <= 360):
         raise HTTPException(status_code=400, detail="Invalid rotation, must be -360..360")
 
@@ -202,18 +201,20 @@ async def watermark(
     out_path = os.path.join(d, "result.pdf")
 
     try:
+        font = None
+        if has_text:
+            t_check = text.strip()
+            font = fitz.Font("cjk")
+            if any(not font.has_glyph(ord(char)) for char in t_check if not char.isspace()):
+                raise HTTPException(400, "Watermark contains characters unsupported by the embedded font")
         for page in doc:
             rect = page.rect
             w = rect.width
             h = rect.height
             margin = 20
 
-            if has_text:
+            if has_text and font is not None:
                 t = text.strip()
-                # MuPDF's bundled Unicode font works offline, including Cyrillic.
-                font = fitz.Font("cjk")
-                if any(not font.has_glyph(ord(char)) for char in t if not char.isspace()):
-                    raise HTTPException(400, "Watermark contains characters unsupported by the embedded font")
                 page.insert_font(fontname="watermark_unicode", fontbuffer=font.buffer)
                 matrix = fitz.Matrix(rotation_i)
                 # Text morphs use PDF's y-up coordinates; page rectangles use y-down.

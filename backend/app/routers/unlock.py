@@ -37,9 +37,10 @@ async def unlock_pdf(
     file: UploadFile = File(...),
     password: str | None = Form(default=None),
 ):
-    if password is None or str(password).strip() == "":
-        raise HTTPException(status_code=400, detail="password required")
-    pwd = str(password)
+    if password is None:
+        pwd = ""
+    else:
+        pwd = str(password)
 
     data = await file.read()
     if len(data) > MAX_FILE_SIZE:
@@ -75,7 +76,7 @@ async def unlock_pdf(
                 out_path = os.path.join(d, "result.pdf")
                 try:
                     # save with no encryption; garbage clean
-                    doc.save(out_path, garbage=4, deflate=True, clean=True)
+                    doc.save(out_path, encryption=fitz.PDF_ENCRYPT_NONE, garbage=4, deflate=True, clean=True)
                     doc.close()
                 except Exception as e:
                     shutil.rmtree(d, ignore_errors=True)
@@ -90,14 +91,23 @@ async def unlock_pdf(
                 background_tasks.add_task(schedule_delete, out_path)
                 return FileResponse(out_path, filename="unlocked.pdf", media_type="application/pdf")
             else:
-                # not encrypted - just return decrypted (no-op) via pypdf or fitz
-                # we will fall through to pypdf handling which will just copy
+                # not encrypted - save directly via fitz so valid MuPDF PDFs aren't rejected by pypdf
+                uid = str(uuid.uuid4())
+                d = os.path.join(TMP_ROOT, uid)
+                os.makedirs(d, exist_ok=True)
+                out_path = os.path.join(d, "result.pdf")
                 try:
+                    doc.save(out_path, encryption=fitz.PDF_ENCRYPT_NONE, garbage=4, deflate=True)
                     doc.close()
-                except Exception:
-                    pass
-                # not encrypted: still try pypdf path to ensure no encryption
-                decrypted_via_fitz = False
+                except Exception as e:
+                    shutil.rmtree(d, ignore_errors=True)
+                    try:
+                        doc.close()
+                    except Exception:
+                        pass
+                    raise HTTPException(status_code=400, detail=f"Unlock failed: {e}")
+                background_tasks.add_task(schedule_delete, out_path)
+                return FileResponse(out_path, filename="unlocked.pdf", media_type="application/pdf")
         except HTTPException:
             raise
         except Exception as e:

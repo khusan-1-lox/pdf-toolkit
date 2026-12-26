@@ -37,6 +37,48 @@ def _out_path(input_path: str, suffix: str, ext: str = ".pdf") -> str:
         out = os.path.join(os.path.dirname(out), f"{base}{suffix}_{uuid.uuid4().hex[:6]}{ext}")
     return out
 
+def _find_libreoffice() -> Optional[str]:
+    import glob
+    found = shutil.which("soffice") or shutil.which("libreoffice")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        *glob.glob(r"C:\Program Files\LibreOffice*\program\soffice.exe"),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _run_soffice(soffice: str, input_file: str, out_dir: str, timeout: int = 60):
+    import subprocess
+    profile_dir = tempfile.mkdtemp(prefix="lo-mcp-")
+    try:
+        profile_uri = "file:///" + os.path.abspath(profile_dir).replace("\\", "/").lstrip("/")
+        return subprocess.run(
+            [soffice, f"-env:UserInstallation={profile_uri}", "--headless", "--invisible", "--norestore", "--convert-to", "pdf", "--outdir", out_dir, input_file],
+            capture_output=True,
+            timeout=timeout,
+        )
+    finally:
+        shutil.rmtree(profile_dir, ignore_errors=True)
+
+
+def _find_tesseract() -> Optional[str]:
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def _handle_error(e: Exception) -> str:
     if isinstance(e, FileNotFoundError):
         return f"Error: {e}"
@@ -150,13 +192,12 @@ async def pdf_merge(params: MergeInput) -> str:
         for p in params.input_files:
             _ensure_exists(p)
         out = params.output_file or _out_path(params.input_files[0], "_merged")
-        from pypdf import PdfMerger
-        merger = PdfMerger()
+        from pypdf import PdfReader, PdfWriter
+        writer = PdfWriter()
         for p in params.input_files:
-            merger.append(p)
-        merger.write(out)
-        merger.close()
-        from pypdf import PdfReader
+            writer.append(p)
+        with open(out, "wb") as f:
+            writer.write(f)
         pages = len(PdfReader(out).pages)
         return json.dumps({"output_file": out, "pages": pages, "sources": len(params.input_files)}, indent=2, ensure_ascii=False)
     except Exception as e:
@@ -211,24 +252,34 @@ async def pdf_compress(params: CompressInput) -> str:
             import fitz
         except ImportError:
             import pymupdf as fitz
-        doc = fitz.open(params.input_file)
-        if len(doc) == 0:
-            return "Error: PDF has no pages"
-        if params.quality == "low":
-            for page in doc:
-                for img in page.get_images(full=True):
-                    try:
-                        xref = img[0]
-                        pix = fitz.Pixmap(doc, xref)
-                        if pix.w >= 50 and pix.h >= 50:
-                            if pix.n > 4:
-                                pix = fitz.Pixmap(fitz.csRGB, pix)
-                            jpg = pix.tobytes("jpg", jpg_quality=30)
-                            doc.update_stream(xref, jpg)
-                    except Exception:
-                        continue
-        doc.save(out, garbage=4, deflate=True, clean=True)
-        doc.close()
+        with fitz.open(params.input_file) as doc:
+            if len(doc) == 0:
+                return "Error: PDF has no pages"
+            if params.quality == "low":
+                visited = set()
+                for page in doc:
+                    for img in page.get_images(full=True):
+                        xref, smask, width, height = img[:4]
+                        if xref in visited or smask or min(width, height) < 64:
+                            continue
+                        visited.add(xref)
+                        try:
+                            original = doc.extract_image(xref)
+                            from PIL import Image
+                            with Image.open(io.BytesIO(original["image"])) as source:
+                                if source.mode not in ("RGB", "L"):
+                                    continue
+                                copy_img = source.copy()
+                            copy_img.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+                            buf = io.BytesIO()
+                            copy_img.save(buf, "JPEG", quality=45, optimize=True)
+                            copy_img.close()
+                            encoded = buf.getvalue()
+                            if len(encoded) < len(original["image"]):
+                                page.replace_image(xref, stream=encoded)
+                        except Exception:
+                            continue
+            doc.save(out, garbage=4, deflate=True, clean=True)
         orig = os.path.getsize(params.input_file)
         comp = os.path.getsize(out)
         return json.dumps({"output_file": out, "original_bytes": orig, "compressed_bytes": comp, "saved_percent": round((1-comp/orig)*100,1) if orig else 0}, indent=2)
@@ -310,24 +361,65 @@ async def pdf_watermark(params: WatermarkInput) -> str:
             _ensure_exists(params.image_file)
         out = params.output_file or _out_path(params.input_file, "_watermarked")
         import fitz
-        doc = fitz.open(params.input_file)
-        for page in doc:
-            rect = page.rect
+        from PIL import Image
+        pos = (params.position or "center").strip().lower()
+        margin = 20
+        with fitz.open(params.input_file) as doc:
+            font = None
             if params.text:
-                # Simple text watermark diagonal
-                page.insert_textbox(rect, params.text, fontsize=48, color=(0.8,0.8,0.8), align=1, overlay=True)
+                font = fitz.Font("cjk")
+            img_png = None
+            img_w = img_h = 0
             if params.image_file:
-                # Place image at position
-                pix_w = 150
-                x, y = rect.width/2 - pix_w/2, rect.height/2 - pix_w/2
-                if params.position == "top-left":
-                    x, y = 20, 20
-                elif params.position == "bottom-right":
-                    x, y = rect.width - pix_w - 20, rect.height - pix_w - 20
-                page.insert_image(fitz.Rect(x,y,x+pix_w,y+pix_w), filename=params.image_file, overlay=True, keep_proportion=True)
-        doc.save(out, garbage=4, deflate=True)
-        doc.close()
-        return json.dumps({"output_file": out, "pages": len(fitz.open(out))}, indent=2)
+                with Image.open(params.image_file) as img:
+                    img = img.convert("RGBA")
+                    if params.opacity < 1.0:
+                        r, g, b, a = img.split()
+                        a = a.point(lambda p: int(p * params.opacity))
+                        img = Image.merge("RGBA", (r, g, b, a))
+                    buf = io.BytesIO()
+                    img.save(buf, format="PNG")
+                    img_png = buf.getvalue()
+                    img_w, img_h = img.size
+            for page in doc:
+                rect = page.rect
+                w, h = rect.width, rect.height
+                if params.text and font is not None:
+                    t = params.text.strip()
+                    page.insert_font(fontname="wm_unicode", fontbuffer=font.buffer)
+                    size = 42.0
+                    bounds_m = fitz.Matrix(-45)
+                    bounds = fitz.Rect(0, -font.ascender * size, font.text_length(t, fontsize=size), -font.descender * size) * bounds_m
+                    factor = min(1.0, max(1, w - 2 * margin) / max(1, bounds.width), max(1, h - 2 * margin) / max(1, bounds.height))
+                    size *= factor
+                    bounds = fitz.Rect(0, -font.ascender * size, font.text_length(t, fontsize=size), -font.descender * size) * bounds_m
+                    left = (w - bounds.width) / 2 if pos == "center" else (margin if "left" in pos else w - margin - bounds.width)
+                    top = (h - bounds.height) / 2 if pos == "center" else (margin if "top" in pos else h - margin - bounds.height)
+                    origin = fitz.Point(left - bounds.x0, top - bounds.y0)
+                    page.insert_text(origin, t, fontsize=size, fontname="wm_unicode", color=(0.5, 0.5, 0.5),
+                                     morph=(origin, fitz.Matrix(45)), stroke_opacity=params.opacity, fill_opacity=params.opacity, overlay=True)
+                if img_png is not None and img_w and img_h:
+                    scale = min(1.0, (w * 0.3) / img_w, (h * 0.3) / img_h)
+                    nw, nh = img_w * scale, img_h * scale
+                    if pos == "top-left":
+                        x0, y0 = margin, margin
+                    elif pos == "top-right":
+                        x0, y0 = w - nw - margin, margin
+                    elif pos == "bottom-left":
+                        x0, y0 = margin, h - nh - margin
+                    elif pos == "bottom-right":
+                        x0, y0 = w - nw - margin, h - nh - margin
+                    else:
+                        x0, y0 = (w - nw) / 2, (h - nh) / 2
+                    page.insert_image(fitz.Rect(x0, y0, x0 + nw, y0 + nh), stream=img_png, overlay=True, keep_proportion=True)
+            if font is not None:
+                try:
+                    doc.subset_fonts()
+                except Exception:
+                    pass
+            page_count = len(doc)
+            doc.save(out, garbage=4, deflate=True)
+        return json.dumps({"output_file": out, "pages": page_count}, indent=2)
     except Exception as e:
         return _handle_error(e)
 
@@ -382,34 +474,42 @@ async def word_to_pdf(params: WordToPdfInput) -> str:
     try:
         _ensure_exists(params.input_file)
         out = params.output_file or _out_path(params.input_file, "", ".pdf")
-        tmpdir = tempfile.mkdtemp()
-        try:
-            import subprocess, asyncio
-            proc = await asyncio.to_thread(subprocess.run, ["soffice","--headless","--invisible","--norestore","--convert-to","pdf","--outdir",tmpdir, params.input_file], capture_output=True, timeout=30)
-            if proc.returncode == 0:
-                candidates = [os.path.join(tmpdir,f) for f in os.listdir(tmpdir) if f.endswith(".pdf")]
-                if candidates:
-                    shutil.copy(candidates[0], out)
-                    return json.dumps({"output_file": out, "engine": "libreoffice"}, indent=2)
-        except Exception:
-            pass
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-        # Fallback: text-only via python-docx + fitz
+        soffice = _find_libreoffice()
+        if soffice:
+            tmpdir = tempfile.mkdtemp()
+            try:
+                import asyncio
+                proc = await asyncio.to_thread(_run_soffice, soffice, params.input_file, tmpdir, 60)
+                if proc.returncode == 0:
+                    candidates = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if f.lower().endswith(".pdf")]
+                    if candidates:
+                        shutil.copy(candidates[0], out)
+                        return json.dumps({"output_file": out, "engine": "libreoffice"}, indent=2)
+            except Exception:
+                pass
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+        # Fallback: text-only via python-docx + fitz (with Unicode font)
         from docx import Document
         import fitz
         docx_doc = Document(params.input_file)
-        pdf = fitz.open()
-        page = pdf.new_page()
-        y = 40
-        for para in docx_doc.paragraphs:
-            if y > 800:
-                page = pdf.new_page()
-                y = 40
-            page.insert_text((40,y), para.text, fontsize=11)
-            y += 16
-        pdf.save(out)
-        pdf.close()
+        font = fitz.Font("cjk")
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            page.insert_font(fontname="uni", fontbuffer=font.buffer)
+            y = 40
+            for para in docx_doc.paragraphs:
+                if y > 800:
+                    page = pdf.new_page()
+                    page.insert_font(fontname="uni", fontbuffer=font.buffer)
+                    y = 40
+                page.insert_text((40, y), para.text, fontsize=11, fontname="uni")
+                y += 16
+            try:
+                pdf.subset_fonts()
+            except Exception:
+                pass
+            pdf.save(out)
         return json.dumps({"output_file": out, "engine": "fallback"}, indent=2)
     except Exception as e:
         return _handle_error(e)
@@ -484,20 +584,37 @@ async def pdf_to_ppt(params: PdfToPptInput) -> str:
         out = params.output_file or _out_path(params.input_file, "", ".pptx")
         import fitz
         from pptx import Presentation
-        doc = fitz.open(params.input_file)
-        prs = Presentation()
-        prs.slide_width = int(13.33*914400)
-        prs.slide_height = int(7.5*914400)
-        blank = prs.slide_layouts[6]
-        for page in doc:
-            pix = page.get_pixmap(dpi=120)
-            tmp = out + f"_tmp_{page.number}.png"
-            pix.save(tmp)
-            slide = prs.slides.add_slide(blank)
-            slide.shapes.add_picture(tmp, 0,0, width=prs.slide_width, height=prs.slide_height)
-            os.remove(tmp)
-        prs.save(out)
-        return json.dumps({"output_file": out, "slides": len(doc)}, indent=2)
+        with fitz.open(params.input_file) as doc:
+            prs = Presentation()
+            prs.slide_width = int(13.333 * 914400)
+            prs.slide_height = int(7.5 * 914400)
+            blank = prs.slide_layouts[6]
+            slide_ratio = prs.slide_width / prs.slide_height
+            for page in doc:
+                pix = page.get_pixmap(dpi=150, alpha=False)
+                tmp = out + f"_tmp_{page.number}.png"
+                try:
+                    pix.save(tmp)
+                    slide = prs.slides.add_slide(blank)
+                    img_ratio = pix.width / max(1, pix.height)
+                    if img_ratio > slide_ratio:
+                        pic_w = prs.slide_width
+                        pic_h = int(pic_w / img_ratio)
+                        left, top = 0, (prs.slide_height - pic_h) // 2
+                    else:
+                        pic_h = prs.slide_height
+                        pic_w = int(pic_h * img_ratio)
+                        left, top = (prs.slide_width - pic_w) // 2, 0
+                    slide.shapes.add_picture(tmp, left, top, width=pic_w, height=pic_h)
+                finally:
+                    if os.path.exists(tmp):
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
+            prs.save(out)
+            slides = len(doc)
+        return json.dumps({"output_file": out, "slides": slides}, indent=2)
     except Exception as e:
         return _handle_error(e)
 
@@ -507,18 +624,22 @@ async def excel_to_pdf(params: ExcelToPdfInput) -> str:
     try:
         _ensure_exists(params.input_file)
         out = params.output_file or _out_path(params.input_file, "", ".pdf")
+        soffice = _find_libreoffice()
+        if not soffice:
+            return "Error: LibreOffice (soffice) is not installed"
         tmpdir = tempfile.mkdtemp()
-        import subprocess, asyncio
-        proc = await asyncio.to_thread(subprocess.run, ["soffice","--headless","--invisible","--norestore","--convert-to","pdf","--outdir",tmpdir, params.input_file], capture_output=True, timeout=30)
-        candidates = [os.path.join(tmpdir,f) for f in os.listdir(tmpdir) if f.endswith(".pdf")] if os.path.exists(tmpdir) else []
-        if proc.returncode == 0 and candidates:
-            shutil.copy(candidates[0], out)
+        try:
+            import asyncio
+            proc = await asyncio.to_thread(_run_soffice, soffice, params.input_file, tmpdir, 60)
+            candidates = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if f.lower().endswith(".pdf")] if os.path.exists(tmpdir) else []
+            if proc.returncode == 0 and candidates:
+                shutil.copy(candidates[0], out)
+                return json.dumps({"output_file": out, "engine": "libreoffice"}, indent=2)
+            if proc.returncode != 0:
+                return f"Error: LibreOffice failed: {(proc.stderr or b'').decode('utf-8', errors='replace')[:500]}"
+            return "Error: No PDF produced"
+        finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
-            return json.dumps({"output_file": out, "engine": "libreoffice"}, indent=2)
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        if proc.returncode != 0:
-            return f"Error: LibreOffice failed: {proc.stderr.decode()[:500] if proc.stderr else 'unknown'}"
-        return f"Error: No PDF produced"
     except Exception as e:
         return _handle_error(e)
 
@@ -528,16 +649,21 @@ async def ppt_to_pdf(params: PptToPdfInput) -> str:
     try:
         _ensure_exists(params.input_file)
         out = params.output_file or _out_path(params.input_file, "", ".pdf")
+        soffice = _find_libreoffice()
+        if not soffice:
+            return "Error: LibreOffice (soffice) is not installed"
         tmpdir = tempfile.mkdtemp()
-        import subprocess, asyncio
-        proc = await asyncio.to_thread(subprocess.run, ["soffice","--headless","--invisible","--norestore","--convert-to","pdf","--outdir",tmpdir, params.input_file], capture_output=True, timeout=30)
-        candidates = [os.path.join(tmpdir,f) for f in os.listdir(tmpdir) if f.endswith(".pdf")] if os.path.exists(tmpdir) else []
-        if candidates:
-            shutil.copy(candidates[0], out)
+        try:
+            import asyncio
+            proc = await asyncio.to_thread(_run_soffice, soffice, params.input_file, tmpdir, 60)
+            candidates = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if f.lower().endswith(".pdf")] if os.path.exists(tmpdir) else []
+            if proc.returncode == 0 and candidates:
+                shutil.copy(candidates[0], out)
+                return json.dumps({"output_file": out, "engine": "libreoffice"}, indent=2)
+            err = (proc.stderr or b"").decode("utf-8", errors="replace")[:500] if proc.stderr else "No PDF produced"
+            return f"Error: {err}"
+        finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
-            return json.dumps({"output_file": out, "engine": "libreoffice"}, indent=2)
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        return _handle_error(RuntimeError(proc.stderr.decode()[:500] if proc.stderr else "No PDF produced"))
     except Exception as e:
         return _handle_error(e)
 
@@ -549,22 +675,25 @@ async def ocr_pdf(params: OcrInput) -> str:
         out = params.output_file or _out_path(params.input_file, "_ocr")
         import fitz, pytesseract
         from PIL import Image
-        doc = fitz.open(params.input_file)
-        out_doc = fitz.open()
-        for page in doc:
-            pix = page.get_pixmap(dpi=200)
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            text = pytesseract.image_to_string(img, lang=params.lang)
-            new_page = out_doc.new_page(width=page.rect.width, height=page.rect.height)
-            # embed original image + invisible text
-            tmp = out + f"_tmp_{page.number}.png"
-            pix.save(tmp)
-            new_page.insert_image(new_page.rect, filename=tmp)
-            # add searchable text as overlay (white on white small)
-            new_page.insert_text((0,0), text, fontsize=1, color=(1,1,1))
-            os.remove(tmp)
-        out_doc.save(out)
-        return json.dumps({"output_file": out, "pages": len(out_doc)}, indent=2)
+        exe = _find_tesseract()
+        if exe:
+            pytesseract.pytesseract.tesseract_cmd = exe
+        with fitz.open(params.input_file) as doc, fitz.open() as out_doc:
+            for page in doc:
+                area = max(1.0, page.rect.width * page.rect.height)
+                scale = min(200 / 72, (16_000_000 / area) ** 0.5)
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                with Image.open(io.BytesIO(pix.tobytes("png"))) as img:
+                    pdf_bytes = pytesseract.image_to_pdf_or_hocr(
+                        img, extension="pdf", lang=params.lang,
+                        config=f"--dpi {max(1, round(scale * 72))}", timeout=120,
+                    )
+                with fitz.open(stream=pdf_bytes, filetype="pdf") as recognized:
+                    target = out_doc.new_page(width=page.rect.width, height=page.rect.height)
+                    target.show_pdf_page(target.rect, recognized, 0)
+            pages = len(out_doc)
+            out_doc.save(out, garbage=4, deflate=True)
+        return json.dumps({"output_file": out, "pages": pages}, indent=2)
     except Exception as e:
         return _handle_error(e)
 

@@ -41,6 +41,12 @@ async def pdf_to_excel(background_tasks: BackgroundTasks, file: UploadFile = Fil
     out_path = os.path.join(d, "converted.xlsx")
     try:
         await asyncio.to_thread(convert_pdf_to_xlsx, in_path, out_path)
+    except (FileNotFoundError, ImportError) as e:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(status_code=503, detail=f"PDF to Excel requires openpyxl/pdfplumber: {e}")
+    except ValueError as e:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         shutil.rmtree(d, ignore_errors=True)
         raise HTTPException(status_code=422, detail=f"Conversion failed: {e}")

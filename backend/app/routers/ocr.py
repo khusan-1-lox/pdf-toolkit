@@ -33,9 +33,25 @@ def schedule_delete(path: str):
     threading.Thread(target=delete, daemon=True).start()
 
 
+def find_tesseract() -> str | None:
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def check_ocr_engine(lang: str):
     if not HAS_TESS:
         raise HTTPException(503, "OCR requires pytesseract and the Tesseract OCR application on the server")
+    exe = find_tesseract()
+    if exe:
+        pytesseract.pytesseract.tesseract_cmd = exe
     try:
         pytesseract.get_tesseract_version()
         available = set(pytesseract.get_languages(config=""))
@@ -57,7 +73,8 @@ async def do_ocr(in_path: str, out_path: str, lang: str = "rus+eng"):
             with fitz.open() as result:
                 for page in source:
                     # Limit raster allocation for oversized engineering drawings.
-                    scale = min(200 / 72, (16_000_000 / (page.rect.width * page.rect.height)) ** 0.5)
+                    area = max(1.0, page.rect.width * page.rect.height)
+                    scale = min(200 / 72, (16_000_000 / area) ** 0.5)
                     pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
                     with Image.open(io.BytesIO(pix.tobytes("png"))) as image:
                         # Tesseract's PDF renderer embeds accurately positioned,

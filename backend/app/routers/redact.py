@@ -53,11 +53,20 @@ async def redact_pdf(
     # If texts provided as empty and hide_images false => error
     texts_list = []
     if texts is not None and str(texts).strip() != "":
-        # split by comma
-        raw = str(texts)
-        # allow comma separated; also handle if single phrase with spaces
-        parts = [p.strip() for p in raw.split(",")]
-        texts_list = [p for p in parts if p != ""]
+        raw = str(texts).strip()
+        if raw.startswith("["):
+            try:
+                import json
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    texts_list = [str(p).strip() for p in parsed if str(p).strip()]
+            except Exception:
+                texts_list = []
+        if not texts_list:
+            if "\n" in raw or "\r" in raw:
+                texts_list = [p.strip() for p in raw.splitlines() if p.strip()]
+            else:
+                texts_list = [p.strip() for p in raw.split(",") if p.strip()]
 
     # also handle form field "text" alias? fastapi will have texts only, but client might send "texts" correctly
     # If no texts and no hide_images => 400
@@ -81,6 +90,10 @@ async def redact_pdf(
         if "password" in msg or "encrypt" in msg:
             raise HTTPException(status_code=400, detail="Encrypted PDF not supported")
         raise HTTPException(status_code=400, detail="Invalid PDF")
+
+    if doc.needs_pass:
+        doc.close()
+        raise HTTPException(status_code=400, detail="Encrypted PDF not supported")
 
     if len(doc) == 0:
         try:
@@ -129,15 +142,11 @@ async def redact_pdf(
                                 continue
                     except Exception:
                         continue
-            # apply redactions for this page
+            # apply redactions for this page - never silently swallow failures
             try:
-                # default args redact correctly (text=0 means redact). No args is safest.
                 page.apply_redactions()
             except Exception:
-                try:
-                    page.apply_redactions(images=2, graphics=1, text=0)
-                except Exception:
-                    pass
+                page.apply_redactions(images=2, graphics=1, text=0)
 
         uid = str(uuid.uuid4())
         d = os.path.join(TMP_ROOT, uid)
@@ -146,12 +155,16 @@ async def redact_pdf(
         doc.save(out_path, garbage=4, deflate=True, clean=True)
         doc.close()
     except HTTPException:
+        if "d" in locals():
+            shutil.rmtree(d, ignore_errors=True)
         try:
             doc.close()
         except Exception:
             pass
         raise
     except Exception as e:
+        if "d" in locals():
+            shutil.rmtree(d, ignore_errors=True)
         try:
             doc.close()
         except Exception:

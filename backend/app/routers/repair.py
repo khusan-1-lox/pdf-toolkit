@@ -45,33 +45,46 @@ def _repair_sync(in_path: str, out_path: str):
         raise RuntimeError("PyMuPDF (fitz) not available")
 
     # First attempt: fitz open + save garbage=4 deflate clean
+    doc = None
     try:
         doc = fitz.open(in_path)
+        if doc.needs_pass:
+            raise ValueError("Encrypted PDF not supported")
         if len(doc) == 0:
-            doc.close()
             raise ValueError("PDF has no pages")
         doc.save(out_path, garbage=4, deflate=True, clean=True)
-        doc.close()
         return
     except Exception as e1:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+            doc = None
         # fitz failed - try pikepdf if available
         if HAS_PIKEPDF and pikepdf is not None:
             try:
                 with pikepdf.open(in_path) as pdf:
                     pdf.save(out_path)
                 # Second pass: re-save with fitz to deflate/clean if possible (best-effort)
+                doc2 = None
                 try:
                     doc2 = fitz.open(out_path)
                     tmp2 = out_path + ".fitz.tmp"
                     doc2.save(tmp2, garbage=4, deflate=True, clean=True)
                     doc2.close()
+                    doc2 = None
                     shutil.move(tmp2, out_path)
                 except Exception:
-                    # pikepdf output is still valid even if fitz second pass fails
                     pass
+                finally:
+                    if doc2 is not None:
+                        try:
+                            doc2.close()
+                        except Exception:
+                            pass
                 return
             except Exception as e2:
-                # Both fitz and pikepdf failed -> raise 422 with details
                 msg1 = str(e1).lower()
                 if "password" in msg1 or "encrypt" in msg1:
                     raise ValueError(f"Encrypted PDF not supported: {e1}") from e1
@@ -81,6 +94,12 @@ def _repair_sync(in_path: str, out_path: str):
             if "password" in msg or "encrypt" in msg:
                 raise ValueError(f"Encrypted PDF not supported: {e1}") from e1
             raise ValueError(f"Repair failed: {e1}") from e1
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
 
 
 async def _handle_repair(file: UploadFile, background_tasks: BackgroundTasks):

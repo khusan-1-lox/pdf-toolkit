@@ -1,4 +1,4 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException, BackgroundTasks
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse
 import uuid
 import os
@@ -30,7 +30,15 @@ def schedule_delete(path: str):
 async def pdf_to_jpg(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    dpi: str = Form(default="150"),
 ):
+    try:
+        dpi_int = int(round(float(str(dpi).strip().replace(",", "."))))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid dpi: must be between 72 and 300")
+    if not (72 <= dpi_int <= 300):
+        raise HTTPException(status_code=400, detail="Invalid dpi: must be between 72 and 300")
+
     data = await file.read()
     if len(data) > MAX_FILE_SIZE:
         raise HTTPException(status_code=413, detail="File too large")
@@ -57,8 +65,8 @@ async def pdf_to_jpg(
     try:
         from pdf2image import convert_from_path
 
-        # pdf2image requires poppler; try with 150 dpi
-        images = convert_from_path(in_path, dpi=150)
+        # pdf2image requires poppler
+        images = convert_from_path(in_path, dpi=dpi_int)
         if not images:
             raise ValueError("pdf2image produced no images")
     except Exception as e:
@@ -82,45 +90,23 @@ async def pdf_to_jpg(
                 detail=f"PDF rendering unavailable (poppler not found): {pdf2image_error}",
             )
 
+        doc = None
         try:
             doc = fitz.open(in_path)
+            if doc.needs_pass:
+                raise HTTPException(status_code=400, detail="Encrypted PDF not supported")
             if len(doc) == 0:
-                doc.close()
                 raise HTTPException(status_code=400, detail="PDF has no pages")
             # Render each page to PIL Image via pixmap
             from PIL import Image
 
+            scale = dpi_int / 72.0
+            mat = fitz.Matrix(scale, scale)
             images = []
             for page in doc:
-                # Use 2x matrix ~144 dpi (72*2)
-                mat = fitz.Matrix(2, 2)
-                pix = page.get_pixmap(matrix=mat, alpha=False)
-                # Convert pixmap to PIL Image
-                if pix.n >= 4:
-                    # Handle CMYK or RGBA - convert to RGB
-                    # pix.samples is bytes, pix.n is components per pixel
-                    mode = "RGBA" if pix.alpha else "RGB"
-                    # For CMYK (n==4 without alpha) -> convert via fitz
-                    if pix.n == 4 and not pix.alpha:
-                        # Convert CMYK pixmap to RGB
-                        rgb_pix = fitz.Pixmap(fitz.csRGB, pix)
-                        img = Image.frombytes("RGB", [rgb_pix.width, rgb_pix.height], rgb_pix.samples)
-                        rgb_pix = None
-                    else:
-                        img = Image.frombytes(mode, [pix.width, pix.height], pix.samples)
-                        if mode == "RGBA":
-                            # Flatten alpha onto white
-                            bg = Image.new("RGB", img.size, (255, 255, 255))
-                            bg.paste(img, mask=img.split()[3])
-                            img = bg
-                else:
-                    # n==1 (gray) or 3 (RGB)
-                    mode = "RGB" if pix.n == 3 else "L"
-                    img = Image.frombytes(mode, [pix.width, pix.height], pix.samples)
-                    if mode == "L":
-                        img = img.convert("RGB")
+                pix = page.get_pixmap(matrix=mat, alpha=False, colorspace=fitz.csRGB)
+                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
                 images.append(img)
-            doc.close()
             if not images:
                 raise HTTPException(status_code=400, detail="PDF has no pages")
         except HTTPException:
@@ -131,8 +117,13 @@ async def pdf_to_jpg(
             msg = str(e).lower()
             if "password" in msg or "encrypt" in msg:
                 raise HTTPException(status_code=400, detail="Encrypted PDF not supported")
-            # If fitz also fails, likely invalid PDF
             raise HTTPException(status_code=400, detail=f"Invalid PDF: {e}")
+        finally:
+            if doc is not None:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
 
     # At this point images is list of PIL Images
     try:
