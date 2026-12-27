@@ -15,10 +15,11 @@ export async function loadPdfJs() {
   return pdfjsPromise;
 }
 
-export async function openPdfDocument(file: File): Promise<PDFDocumentProxy> {
+export async function openPdfDocument(file: File, password?: string): Promise<PDFDocumentProxy> {
   const pdfjs = await loadPdfJs();
   const data = new Uint8Array(await file.arrayBuffer());
-  const task = pdfjs.getDocument({ data });
+  const params = password !== undefined && password !== "" ? { data, password } : { data };
+  const task = pdfjs.getDocument(params);
   return task.promise;
 }
 

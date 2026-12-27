@@ -39,6 +39,7 @@ from .routers.pdfa import router as pdfa_router
 from .routers.html_to_pdf import router as html_to_pdf_router
 from .routers.repair import router as repair_router
 from .routers.advanced import router as advanced_router
+from .routers.workbench import router as workbench_router
 
 # Security: mask passwords in logs
 class PasswordMaskingFilter(logging.Filter):
@@ -118,6 +119,7 @@ app.include_router(pdfa_router)
 app.include_router(html_to_pdf_router)
 app.include_router(repair_router)
 app.include_router(advanced_router)
+app.include_router(workbench_router)
 
 
 @app.get("/health")

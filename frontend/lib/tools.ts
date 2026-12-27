@@ -58,9 +58,9 @@ export const READER_TOOL = tool(
   "PDF Ридер",
   "PDF Reader",
   "PDF O'quvchi",
-  "Читайте PDF внутри приложения: поиск, оглавление, зум, сепия и ночной режим.",
-  "Read PDFs right in the app with search, contents, zoom, sepia and night mode.",
-  "PDF fayllarni ilova ichida o'qing: qidiruv, mundarija, masshtab, sepiya va tungi rejim.",
+  "Вкладки, организация страниц, поиск, закладки, слои, вложения и свойства PDF.",
+  "Tabs, page organization, search, bookmarks, layers, attachments and PDF properties.",
+  "Varaqalar, sahifalarni tartiblash, qidiruv, xatcho'plar, qatlamlar, ilovalar va PDF xususiyatlari.",
   { popular: true }
 );
 
